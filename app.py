@@ -161,6 +161,30 @@ def page_holdings():
         else:
             st.dataframe(recent, use_container_width=True, hide_index=True)
 
+    st.subheader("End of day (UC5)")
+    st.caption("Refreshes the daily summary, saves each portfolio's total delta, vega and market value "
+               "to RISK_SNAPSHOT and checks them against the DELTA, VEGA and MARKET_VALUE limits")
+    if st.button("Run end-of-day", type="primary"):
+        lines, box = [], st.empty()
+
+        def log(msg):
+            lines.append(str(msg))
+            box.code("\n".join(lines))
+
+        with SessionLocal() as s2:
+            try:
+                r = services.run_end_of_day(s2, log=log)
+                st.success(f"Done: {r['snapshots']} snapshot(s) saved, {r['alerts']} new alert(s).")
+            except Exception as e:
+                st.error(f"End-of-day run failed: {e}")
+    with SessionLocal() as s3:
+        snaps = services.snapshot_history(s3, pid)
+    st.markdown(f"**Risk snapshots: {pmap[pid]}**")
+    if snaps.empty:
+        st.info("No snapshots yet. Click 'Run end-of-day'.")
+    else:
+        st.dataframe(snaps, use_container_width=True, hide_index=True)
+
 
 # ---------------------------------------------------------------------------
 def page_alerts():

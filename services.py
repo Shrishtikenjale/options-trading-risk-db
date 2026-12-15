@@ -6,17 +6,18 @@ transaction starts and ends.
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from decimal import Decimal
 from typing import Optional
 
 import pandas as pd
-from sqlalchemy import func, insert, select
+from sqlalchemy import func, insert, select, text
 from sqlalchemy.orm import Session, selectinload
 
 import config
 from models import (CallTopicWeight, Document, Greeks, ModelRun, ModelTopic, OptionContract,
-                    Portfolio, Position, RiskAlert, RiskLimit, Trade, Trader, Underlying,
-                    document_underlying, v_current_holdings)
+                    OptionQuote, Portfolio, Position, RiskAlert, RiskLimit, RiskSnapshot, Trade,
+                    Trader, Underlying, document_underlying, v_current_holdings)
 
 
 # ---------------------------------------------------------------------------
@@ -333,3 +334,99 @@ def detect_topic_shifts(s: Session, run_id: int, log=print) -> int:
         log(f"{ticker}: TOPIC_SHIFT alert created ({labels[topic]}, {rise * 100:+.1f} pts)")
     s.commit()
     return created
+
+
+# ---------------------------------------------------------------------------
+# UC5: end-of-day processing
+# ---------------------------------------------------------------------------
+REFRESH_SQL = Path(__file__).resolve().parent / "sql" / "p3_refresh_summary.sql"
+EOD_METRICS = ("DELTA", "VEGA", "MARKET_VALUE")
+
+
+def refresh_daily_summary(s: Session) -> int:
+    """Runs p3_refresh_summary.sql (TRUNCATE + INSERT ... SELECT) and returns the row count."""
+    sql = re.sub(r"--[^\n]*", "", REFRESH_SQL.read_text(encoding="utf-8-sig"))
+    for statement in (part.strip() for part in sql.split(";")):
+        if statement and not statement.upper().startswith("USE "):
+            s.execute(text(statement))
+    s.commit()
+    return s.scalar(text("SELECT COUNT(*) FROM STOCK_DAILY_SUMMARY"))
+
+
+def _latest_per_contract(model, time_col, *cols):
+    """Newest row per contract of GREEKS or OPTION_QUOTE (served by their primary keys)."""
+    newest = (select(model.ContractId, func.max(time_col).label("t"))
+              .group_by(model.ContractId).subquery())
+    return (select(model.ContractId, *cols)
+            .join(newest, (model.ContractId == newest.c.ContractId) & (time_col == newest.c.t))
+            .subquery())
+
+
+def run_end_of_day(s: Session, log=print) -> dict:
+    """1. Refresh STOCK_DAILY_SUMMARY.
+    2. For each portfolio, add up delta, vega and market value of all positions using the
+       latest Greeks and the latest quote (mid price; average cost if there is no quote)
+       and save the totals as one RISK_SNAPSHOT row.
+    3. Compare the totals with the DELTA, VEGA and MARKET_VALUE limits and raise a FLAG
+       alert (with no trade) if one is exceeded and no open end-of-day alert exists for it."""
+    rows_summary = refresh_daily_summary(s)
+    log(f"Daily summary refreshed: {rows_summary} rows")
+
+    now = datetime.now().replace(microsecond=0)
+    g = _latest_per_contract(Greeks, Greeks.CalcTime, Greeks.Delta, Greeks.Vega)
+    q = _latest_per_contract(OptionQuote, OptionQuote.QuoteTime,
+                             ((OptionQuote.Bid + OptionQuote.Ask) / 2).label("Mid"))
+    rows = s.execute(
+        select(Position.PortfolioId, Position.Quantity, Position.AvgCost,
+               OptionContract.Multiplier, g.c.Delta, g.c.Vega, q.c.Mid)
+        .join(OptionContract, OptionContract.ContractId == Position.ContractId)
+        .join(g, g.c.ContractId == Position.ContractId, isouter=True)
+        .join(q, q.c.ContractId == Position.ContractId, isouter=True)
+        .where(Position.Quantity != 0)
+    ).all()
+
+    totals = {}
+    for pid, qty, avg_cost, mult, delta, vega, mid in rows:
+        t = totals.setdefault(pid, {"DELTA": 0.0, "VEGA": 0.0, "MARKET_VALUE": 0.0, "no_quote": 0})
+        size = qty * mult
+        t["DELTA"] += size * float(delta or 0)
+        t["VEGA"] += size * float(vega or 0)
+        if mid is None:
+            t["no_quote"] += 1
+        t["MARKET_VALUE"] += size * float(mid if mid is not None else avg_cost)
+
+    alerts = 0
+    for pid, t in totals.items():
+        s.merge(RiskSnapshot(PortfolioId=pid, SnapshotTime=now,
+                             TotDelta=Decimal(f"{t['DELTA']:.8f}"), TotVega=Decimal(f"{t['VEGA']:.8f}"),
+                             MarketValue=Decimal(f"{t['MARKET_VALUE']:.6f}")))
+        log(f"Portfolio {pid}: delta {t['DELTA']:,.0f}, vega {t['VEGA']:,.0f}, "
+            f"market value {t['MARKET_VALUE']:,.0f}"
+            + (f" ({t['no_quote']} position(s) valued at average cost: no quote)" if t["no_quote"] else ""))
+        for metric in EOD_METRICS:
+            limit = current_limit(s, pid, metric, now)
+            if limit is None or abs(t[metric]) <= float(limit.MaxValue):
+                continue
+            open_alert = s.scalars(select(RiskAlert).where(
+                RiskAlert.LimitId == limit.LimitId, RiskAlert.TradeId.is_(None),
+                RiskAlert.DocumentId.is_(None), RiskAlert.Status == "OPEN")).first()
+            if open_alert:
+                log(f"   {metric} still above its limit (alert {open_alert.AlertId} is already open)")
+                continue
+            s.add(RiskAlert(LimitId=limit.LimitId, TradeId=None, DocumentId=None, AlertTime=now,
+                            Action="FLAG", Status="OPEN",
+                            Details=f"End of day: portfolio {metric} {t[metric]:,.0f} exceeds the "
+                                    f"limit of {float(limit.MaxValue):,.0f}"))
+            alerts += 1
+            log(f"   {metric} {t[metric]:,.0f} exceeds the limit {float(limit.MaxValue):,.0f}: FLAG alert created")
+    s.commit()
+    return {"summary_rows": rows_summary, "snapshots": len(totals), "alerts": alerts}
+
+
+def snapshot_history(s: Session, portfolio_id: int) -> pd.DataFrame:
+    # Served by the primary key (PortfolioId, SnapshotTime)
+    snaps = s.scalars(select(RiskSnapshot).where(RiskSnapshot.PortfolioId == portfolio_id)
+                      .order_by(RiskSnapshot.SnapshotTime.desc()).limit(20)).all()
+    return pd.DataFrame([{"SnapshotTime": r.SnapshotTime, "Total delta": round(float(r.TotDelta)),
+                          "Total vega": round(float(r.TotVega)),
+                          "Market value ($)": round(float(r.MarketValue), 2)} for r in snaps])

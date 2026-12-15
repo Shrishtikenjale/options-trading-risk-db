@@ -12,6 +12,7 @@ SCRIPTS = (
     "p3_sample_data_and_tests.sql",  # Creates the transcript and refreshes the summary.
     "p3_update_model_outputs.sql",   # Links the existing transcript to its results.
     "p4_schema_update.sql",
+    "p4_uc5_quotes.sql",       # Closing quotes and end-of-day limits (UC5).
 )
 
 

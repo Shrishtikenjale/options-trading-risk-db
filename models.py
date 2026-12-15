@@ -69,6 +69,24 @@ class Greeks(Base):
     Theta: Mapped[Decimal] = mapped_column(Numeric(18, 6))
 
 
+class OptionQuote(Base):
+    __tablename__ = "OPTION_QUOTE"
+    ContractId: Mapped[int] = mapped_column(ForeignKey("OPTION_CONTRACT.ContractId"), primary_key=True)
+    QuoteTime: Mapped[datetime] = mapped_column(DateTime, primary_key=True)
+    Bid: Mapped[Decimal] = mapped_column(Numeric(18, 6))
+    Ask: Mapped[Decimal] = mapped_column(Numeric(18, 6))
+    ImpliedVol: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 6))
+
+
+class RiskSnapshot(Base):
+    __tablename__ = "RISK_SNAPSHOT"
+    PortfolioId: Mapped[int] = mapped_column(ForeignKey("PORTFOLIO.PortfolioId"), primary_key=True)
+    SnapshotTime: Mapped[datetime] = mapped_column(DateTime, primary_key=True)
+    TotDelta: Mapped[Decimal] = mapped_column(Numeric(20, 8))
+    TotVega: Mapped[Decimal] = mapped_column(Numeric(20, 8))
+    MarketValue: Mapped[Decimal] = mapped_column(Numeric(20, 6))
+
+
 class Trade(Base):
     __tablename__ = "TRADE"
     TradeId: Mapped[int] = mapped_column(Integer, primary_key=True)
